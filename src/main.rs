@@ -158,7 +158,7 @@ fn desired_icon_size(st: WsState, style: i64) -> String {
         2 => "0;0;".into(),
         1 => {
             let total = st.total();
-            let w_svg = 4 + total * 18 + (total - 1) * 3;
+            let w_svg = 22 + total * 18 + (total - 1) * 3;
             let icon_w = ((28 * w_svg) + 11) / 22;
             format!("{icon_w};28;")
         }
@@ -244,12 +244,13 @@ fn render_svg(st: WsState, style: i64, box_aspect: f64) -> String {
         let active_idx = st.index();
         let cell = 18.0_f64;
         let gap = 3.0_f64;
-        let pad_x = 2.0_f64;
-        let w_svg = (pad_x * 2.0 + total as f64 * cell + (total as f64 - 1.0) * gap).round();
+        let pad_left = 2.0_f64;
+        let pad_right = 20.0_f64;
+        let w_svg = (pad_left + pad_right + total as f64 * cell + (total as f64 - 1.0) * gap).round();
         let ry = (h_svg - cell) * 0.5;
         let mut items = String::new();
         for i in 0..total {
-            let rx = pad_x + i as f64 * (cell + gap);
+            let rx = pad_left + i as f64 * (cell + gap);
             let cx = rx + cell * 0.5;
             let num = i + 1;
             if i == active_idx {
@@ -319,7 +320,30 @@ fn applet_proxy(conn: &Connection, path: &OwnedObjectPath) -> zbus::Result<Proxy
         .build()
 }
 
+
+fn enforce_single_instance(name: &str) {
+    unsafe extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    let dir = std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/tmp".to_string());
+    let pid_path = std::path::PathBuf::from(dir).join(format!("{name}.pid"));
+    let my_pid = std::process::id();
+    if let Ok(contents) = std::fs::read_to_string(&pid_path) {
+        if let Ok(old_pid) = contents.trim().parse::<u32>() {
+            if old_pid != 0 && old_pid != my_pid {
+                unsafe {
+                    kill(old_pid as i32, 15);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(60));
+            }
+        }
+    }
+    let _ = std::fs::write(&pid_path, format!("{my_pid}
+"));
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    enforce_single_instance("wayfire-switcher");
     let args: Vec<String> = env::args().collect();
     if args.len() < 4 {
         eprintln!("WayfireSwitcher is started by Cairo-Dock.");
@@ -443,9 +467,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         applet_get_f64(&proxy, "width"),
                     ) {
                         if iw > 1.0 {
-                            let left = ix - iw * 0.5;
-                            let rel = ((cx - left) / iw).clamp(0.0, 0.9999);
-                            let idx = (rel * st.total() as f64).floor() as i64;
+                            let total = st.total();
+                            let w_svg = 22.0 + total as f64 * 18.0 + (total as f64 - 1.0) * 3.0;
+                            let pad_l = iw * (2.0 / w_svg);
+                            let pad_r = iw * (20.0 / w_svg);
+                            let inner_w = (iw - pad_l - pad_r).max(1.0);
+                            let left = ix - iw * 0.5 + pad_l;
+                            let rel = ((cx - left) / inner_w).clamp(0.0, 0.9999);
+                            let idx = (rel * total as f64).floor() as i64;
                             set_ws(&sock, st, idx % st.w, idx / st.w);
                             continue;
                         }
