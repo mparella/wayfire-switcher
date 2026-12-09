@@ -1,0 +1,354 @@
+//! WayfireSwitcher: a native Wayfire workspace switcher third-party applet for Cairo-Dock.
+//!
+//! Talks directly to Wayfire's JSON IPC socket ($WAYFIRE_SOCKET) and Cairo-Dock's
+//! D-Bus applet interface — zero patches to Cairo-Dock required.
+
+use std::io::{Read, Write};
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+use std::{env, fs, process, thread};
+
+use serde_json::{json, Value};
+use zbus::blocking::{proxy::Builder, Connection, Proxy};
+use zbus::proxy::CacheProperties;
+use zbus::zvariant::OwnedObjectPath;
+
+const DOCK_BUS_NAME: &str = "org.cairodock.CairoDock";
+const APPLET_IFACE: &str = "org.cairodock.CairoDock.applet";
+const SCROLL_DEBOUNCE: Duration = Duration::from_millis(300);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct WsState {
+    x: i64,
+    y: i64,
+    w: i64,
+    h: i64,
+    output_id: i64,
+}
+
+impl Default for WsState {
+    fn default() -> Self {
+        Self { x: 0, y: 0, w: 3, h: 3, output_id: 1 }
+    }
+}
+
+impl WsState {
+    fn index(&self) -> i64 {
+        self.y * self.w + self.x
+    }
+    fn total(&self) -> i64 {
+        (self.w * self.h).max(1)
+    }
+}
+
+#[derive(Clone, Debug)]
+struct Config {
+    /// 0 = Left-click: Grid Popup / Middle-click: Expo
+    /// 1 = Left-click: Expo / Middle-click: Grid Popup
+    click_action: i64,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self { click_action: 0 }
+    }
+}
+
+fn load_config(path: &Path) -> Config {
+    let mut cfg = Config::default();
+    let Ok(text) = fs::read_to_string(path) else { return cfg };
+    let mut in_cfg = false;
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') { continue; }
+        if line.starts_with('[') { in_cfg = line == "[Configuration]"; continue; }
+        if !in_cfg { continue; }
+        if let Some((k, v)) = line.split_once('=') {
+            if k.trim() == "click action" {
+                if let Ok(n) = v.trim().parse::<i64>() { cfg.click_action = n; }
+            }
+        }
+    }
+    cfg
+}
+
+fn find_wayfire_socket() -> Option<String> {
+    if let Ok(s) = env::var("WAYFIRE_SOCKET") {
+        if !s.is_empty() && Path::new(&s).exists() { return Some(s); }
+    }
+    let rt = env::var("XDG_RUNTIME_DIR").ok()?;
+    for entry in fs::read_dir(&rt).ok()?.flatten() {
+        let name = entry.file_name();
+        let s = name.to_string_lossy();
+        if s.starts_with("wayfire-wayland-") && s.ends_with(".socket") {
+            return Some(entry.path().to_string_lossy().into_owned());
+        }
+    }
+    None
+}
+
+fn ipc_send(stream: &mut UnixStream, payload: &Value) -> std::io::Result<()> {
+    let bytes = serde_json::to_vec(payload)?;
+    let len = (bytes.len() as u32).to_le_bytes();
+    stream.write_all(&len)?;
+    stream.write_all(&bytes)?;
+    stream.flush()
+}
+
+fn ipc_recv(stream: &mut UnixStream) -> std::io::Result<Value> {
+    let mut len_buf = [0u8; 4];
+    stream.read_exact(&mut len_buf)?;
+    let len = u32::from_le_bytes(len_buf) as usize;
+    if len > 4 * 1024 * 1024 {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "IPC msg too large"));
+    }
+    let mut buf = vec![0u8; len];
+    stream.read_exact(&mut buf)?;
+    serde_json::from_slice(&buf).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+}
+
+fn ipc_call(sock: &str, method: &str, data: Value) -> Option<Value> {
+    let mut stream = UnixStream::connect(sock).ok()?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+    ipc_send(&mut stream, &json!({ "method": method, "data": data })).ok()?;
+    ipc_recv(&mut stream).ok()
+}
+
+fn query_ws(sock: &str) -> Option<WsState> {
+    let resp = ipc_call(sock, "window-rules/get-focused-output", json!({}))?;
+    let info = resp.get("info")?;
+    let ws = info.get("workspace")?;
+    Some(WsState {
+        x: ws.get("x")?.as_i64()?,
+        y: ws.get("y")?.as_i64()?,
+        w: ws.get("grid_width")?.as_i64()?.max(1),
+        h: ws.get("grid_height")?.as_i64()?.max(1),
+        output_id: info.get("id").and_then(|v| v.as_i64()).unwrap_or(1),
+    })
+}
+
+fn set_ws(sock: &str, st: WsState, x: i64, y: i64) {
+    let _ = ipc_call(sock, "vswitch/set-workspace", json!({
+        "x": x, "y": y, "output-id": st.output_id
+    }));
+}
+
+fn toggle_expo(sock: &str) {
+    let _ = ipc_call(sock, "expo/toggle", json!({}));
+}
+
+fn toggle_popup(applet_dir: &Path) {
+    let script = applet_dir.join("wf-grid-popup.py");
+    let _ = process::Command::new("python3")
+        .arg(&script)
+        .env_remove("GTK_MODULES")
+        .env("UBUNTU_MENUPROXY", "0")
+        .spawn();
+}
+
+/// Render a crisp monochrome grid SVG with aspect ratio max(1, cols/rows)
+/// so wide layouts (like 4x1 or 3x2) keep every workspace cell cleanly square.
+fn render_svg(st: WsState) -> String {
+    let h_svg = 22.0_f64;
+    let ratio = (st.w as f64 / st.h as f64).max(1.0);
+    let w_svg = (h_svg * ratio).round();
+    let pad = 3.0_f64;
+    let area_w = w_svg - 2.0 * pad;
+    let area_h = h_svg - 2.0 * pad;
+    let gap = 1.6_f64;
+    let cw = (area_w - gap * (st.w as f64 - 1.0)) / st.w as f64;
+    let ch = (area_h - gap * (st.h as f64 - 1.0)) / st.h as f64;
+    let r = (cw.min(ch) * 0.25).clamp(0.7, 2.2);
+
+    let mut rects = String::new();
+    for row in 0..st.h {
+        for col in 0..st.w {
+            let rx = pad + col as f64 * (cw + gap);
+            let ry = pad + row as f64 * (ch + gap);
+            if col == st.x && row == st.y {
+                rects.push_str(&format!(
+                    r##"<rect x="{rx:.2}" y="{ry:.2}" width="{cw:.2}" height="{ch:.2}" rx="{r:.2}" fill="#f2f2f2"/>"##
+                ));
+            } else {
+                rects.push_str(&format!(
+                    r##"<rect x="{rx:.2}" y="{ry:.2}" width="{cw:.2}" height="{ch:.2}" rx="{r:.2}" fill="#f2f2f2" fill-opacity="0.28"/>"##
+                ));
+            }
+        }
+    }
+    format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="{w_svg:.0}" height="{h_svg:.0}" viewBox="0 0 {w_svg:.0} {h_svg:.0}">{rects}</svg>"#
+    )
+}
+
+enum Event {
+    WsChanged(WsState),
+    Click,
+    MiddleClick,
+    Scroll(bool),
+    Reload,
+    Stop,
+}
+
+fn applet_proxy(conn: &Connection, path: &OwnedObjectPath) -> zbus::Result<Proxy<'static>> {
+    Builder::new(conn)
+        .destination(DOCK_BUS_NAME)?
+        .path(path.clone())?
+        .interface(APPLET_IFACE)?
+        .cache_properties(CacheProperties::No)
+        .build()
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let args: Vec<String> = env::args().collect();
+    if args.len() < 4 {
+        eprintln!("WayfireSwitcher is started by Cairo-Dock.");
+        process::exit(2);
+    }
+    let id = args[1].clone();
+    let bus_path = OwnedObjectPath::try_from(args[2].clone())?;
+    let conf_path = PathBuf::from(&args[3]);
+    let dock_pid = args.get(6).and_then(|p| p.parse::<u32>().ok());
+    let applet_dir = env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+        .unwrap_or_else(|| PathBuf::from("."));
+    let sock = find_wayfire_socket().ok_or("WAYFIRE_SOCKET not found")?;
+
+    let out_dir = env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .filter(|p| p.is_dir())
+        .unwrap_or_else(env::temp_dir);
+
+    let conn = Connection::session()?;
+    let proxy = applet_proxy(&conn, &bus_path)?;
+    let (tx, rx) = mpsc::channel();
+
+    // Thread 1: Cairo-Dock D-Bus signals
+    {
+        let conn = conn.clone();
+        let bus_path = bus_path.clone();
+        let tx = tx.clone();
+        thread::spawn(move || {
+            let Ok(p) = applet_proxy(&conn, &bus_path) else {
+                let _ = tx.send(Event::Stop);
+                return;
+            };
+            let Ok(signals) = p.receive_all_signals() else {
+                let _ = tx.send(Event::Stop);
+                return;
+            };
+            for msg in signals {
+                let member = msg.header().member().map(|m| m.as_str().to_string());
+                let ev = match member.as_deref() {
+                    Some("on_stop_module") => Event::Stop,
+                    Some("on_reload_module") => Event::Reload,
+                    Some("on_click") => Event::Click,
+                    Some("on_middle_click") => Event::MiddleClick,
+                    Some("on_scroll") => {
+                        let up: bool = msg.body().deserialize().unwrap_or(true);
+                        Event::Scroll(up)
+                    }
+                    _ => continue,
+                };
+                if tx.send(ev).is_err() { break; }
+            }
+            let _ = tx.send(Event::Stop);
+        });
+    }
+
+    // Thread 2: Wayfire IPC live workspace event watcher
+    {
+        let sock = sock.clone();
+        let tx = tx.clone();
+        thread::spawn(move || loop {
+            if let Ok(mut stream) = UnixStream::connect(&sock) {
+                let _ = ipc_send(&mut stream, &json!({
+                    "method": "window-rules/events/watch",
+                    "data": { "events": ["wset-workspace-changed"] }
+                }));
+                let _ = ipc_recv(&mut stream);
+                while let Ok(ev) = ipc_recv(&mut stream) {
+                    if ev.get("event").and_then(|v| v.as_str()) == Some("wset-workspace-changed") {
+                        if let Some(st) = query_ws(&sock) {
+                            if tx.send(Event::WsChanged(st)).is_err() { return; }
+                        }
+                    }
+                }
+            }
+            thread::sleep(Duration::from_secs(2));
+        });
+    }
+
+    let mut cfg = load_config(&conf_path);
+    let mut st = query_ws(&sock).unwrap_or_default();
+    let mut flip = false;
+    let mut last_scroll = Instant::now() - SCROLL_DEBOUNCE;
+
+    let draw = |proxy: &Proxy, st: WsState, flip: &mut bool| -> zbus::Result<()> {
+        *flip = !*flip;
+        let name = format!("wf-switcher-{id}-{}.svg", usize::from(*flip));
+        let path = out_dir.join(&name);
+        let tmp = out_dir.join(format!(".{name}.tmp"));
+        if fs::write(&tmp, render_svg(st)).and_then(|_| fs::rename(&tmp, &path)).is_ok() {
+            proxy.call_method("SetIcon", &(path.to_string_lossy().as_ref(),))?;
+            let label = format!("Workspace {} ({},{})", st.index() + 1, st.x + 1, st.y + 1);
+            proxy.call_method("SetLabel", &(label.as_str(),))?;
+        }
+        Ok(())
+    };
+
+    draw(&proxy, st, &mut flip)?;
+
+    loop {
+        match rx.recv_timeout(Duration::from_secs(10)) {
+            Ok(Event::WsChanged(new_st)) => {
+                if new_st != st {
+                    st = new_st;
+                    if draw(&proxy, st, &mut flip).is_err() { break; }
+                }
+            }
+            Ok(Event::Click) => {
+                if cfg.click_action == 1 {
+                    toggle_expo(&sock);
+                } else {
+                    toggle_popup(&applet_dir);
+                }
+            }
+            Ok(Event::MiddleClick) => {
+                if cfg.click_action == 1 {
+                    toggle_popup(&applet_dir);
+                } else {
+                    toggle_expo(&sock);
+                }
+            }
+            Ok(Event::Scroll(up)) => {
+                if last_scroll.elapsed() >= SCROLL_DEBOUNCE {
+                    last_scroll = Instant::now();
+                    let delta = if up { -1 } else { 1 };
+                    let total = st.total();
+                    let next = (st.index() + delta).rem_euclid(total);
+                    set_ws(&sock, st, next % st.w, next / st.w);
+                }
+            }
+            Ok(Event::Reload) => {
+                cfg = load_config(&conf_path);
+                if let Some(new_st) = query_ws(&sock) { st = new_st; }
+                if draw(&proxy, st, &mut flip).is_err() { break; }
+            }
+            Ok(Event::Stop) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if let Some(pid) = dock_pid {
+                    if !Path::new(&format!("/proc/{pid}")).exists() { break; }
+                }
+            }
+        }
+    }
+
+    for f in 0..2 {
+        let _ = fs::remove_file(out_dir.join(format!("wf-switcher-{id}-{f}.svg")));
+    }
+    Ok(())
+}
