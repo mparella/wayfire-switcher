@@ -13,7 +13,7 @@ use std::{env, fs, process, thread};
 use serde_json::{json, Value};
 use zbus::blocking::{proxy::Builder, Connection, Proxy};
 use zbus::proxy::CacheProperties;
-use zbus::zvariant::OwnedObjectPath;
+use zbus::zvariant::{OwnedObjectPath, OwnedValue};
 
 const DOCK_BUS_NAME: &str = "org.cairodock.CairoDock";
 const APPLET_IFACE: &str = "org.cairodock.CairoDock.applet";
@@ -139,6 +139,20 @@ fn set_ws(sock: &str, st: WsState, x: i64, y: i64) {
     }));
 }
 
+fn query_cursor_x(sock: &str) -> Option<f64> {
+    let resp = ipc_call(sock, "window-rules/get_cursor_position", json!({}))?;
+    resp.get("pos")?.get("x")?.as_f64()
+}
+
+fn applet_get_f64(proxy: &Proxy, prop: &str) -> Option<f64> {
+    let val: OwnedValue = proxy.call_method("Get", &(prop,)).ok()?.body().deserialize().ok()?;
+    if let Ok(v) = i32::try_from(&val) { return Some(v as f64); }
+    if let Ok(v) = u32::try_from(&val) { return Some(v as f64); }
+    if let Ok(v) = i64::try_from(&val) { return Some(v as f64); }
+    if let Ok(v) = f64::try_from(&val) { return Some(v); }
+    None
+}
+
 fn toggle_expo(sock: &str) {
     let _ = ipc_call(sock, "expo/toggle", json!({}));
 }
@@ -165,6 +179,36 @@ fn render_svg(st: WsState, style: i64) -> String {
         );
     }
 
+    if style == 1 {
+        // Clickable linear strip: 1..N numbered pills in a single horizontal row
+        let total = st.total();
+        let active_idx = st.index();
+        let cell = 18.0_f64;
+        let gap = 3.0_f64;
+        let pad_x = 2.0_f64;
+        let w_svg = (pad_x * 2.0 + total as f64 * cell + (total as f64 - 1.0) * gap).round();
+        let ry = (h_svg - cell) * 0.5;
+        let mut items = String::new();
+        for i in 0..total {
+            let rx = pad_x + i as f64 * (cell + gap);
+            let cx = rx + cell * 0.5;
+            let num = i + 1;
+            if i == active_idx {
+                items.push_str(&format!(
+                    r##"<rect x="{rx:.2}" y="{ry:.2}" width="{cell:.2}" height="{cell:.2}" rx="4.5" fill="#f2f2f2"/><text x="{cx:.2}" y="15.0" text-anchor="middle" font-family="Inter, sans-serif" font-size="11.0" font-weight="700" fill="#16161a">{num}</text>"##
+                ));
+            } else {
+                items.push_str(&format!(
+                    r##"<rect x="{rx:.2}" y="{ry:.2}" width="{cell:.2}" height="{cell:.2}" rx="4.5" fill="#f2f2f2" fill-opacity="0.14" stroke="#f2f2f2" stroke-opacity="0.22" stroke-width="0.8"/><text x="{cx:.2}" y="15.0" text-anchor="middle" font-family="Inter, sans-serif" font-size="10.5" font-weight="600" fill="#f2f2f2" fill-opacity="0.82">{num}</text>"##
+                ));
+            }
+        }
+        return format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="{w_svg:.0}" height="{h_svg:.0}" viewBox="0 0 {w_svg:.0} {h_svg:.0}">{items}</svg>"#
+        );
+    }
+
+    // Style 0: Monochrome grid tiles (cols x rows)
     let ratio = (st.w as f64 / st.h as f64).max(1.0);
     let w_svg = (h_svg * ratio).round();
     let pad = 2.5_f64;
@@ -180,33 +224,14 @@ fn render_svg(st: WsState, style: i64) -> String {
         for col in 0..st.w {
             let rx = pad + col as f64 * (cw + gap);
             let ry = pad + row as f64 * (ch + gap);
-            let active = col == st.x && row == st.y;
-            if style == 1 {
-                // Numbered pills (all workspaces)
-                let num = row * st.w + col + 1;
-                let cx = rx + cw * 0.5;
-                let fs = (ch * 0.62).clamp(6.0, 11.5);
-                let cy = ry + ch * 0.5 + fs * 0.35;
-                if active {
-                    items.push_str(&format!(
-                        r##"<rect x="{rx:.2}" y="{ry:.2}" width="{cw:.2}" height="{ch:.2}" rx="{r:.2}" fill="#f2f2f2"/><text x="{cx:.2}" y="{cy:.2}" text-anchor="middle" font-family="Inter, sans-serif" font-size="{fs:.1}" font-weight="700" fill="#16161a">{num}</text>"##
-                    ));
-                } else {
-                    items.push_str(&format!(
-                        r##"<rect x="{rx:.2}" y="{ry:.2}" width="{cw:.2}" height="{ch:.2}" rx="{r:.2}" fill="#f2f2f2" fill-opacity="0.16"/><text x="{cx:.2}" y="{cy:.2}" text-anchor="middle" font-family="Inter, sans-serif" font-size="{fs:.1}" font-weight="600" fill="#f2f2f2" fill-opacity="0.82">{num}</text>"##
-                    ));
-                }
+            if col == st.x && row == st.y {
+                items.push_str(&format!(
+                    r##"<rect x="{rx:.2}" y="{ry:.2}" width="{cw:.2}" height="{ch:.2}" rx="{r:.2}" fill="#f2f2f2"/>"##
+                ));
             } else {
-                // Grid tiles
-                if active {
-                    items.push_str(&format!(
-                        r##"<rect x="{rx:.2}" y="{ry:.2}" width="{cw:.2}" height="{ch:.2}" rx="{r:.2}" fill="#f2f2f2"/>"##
-                    ));
-                } else {
-                    items.push_str(&format!(
-                        r##"<rect x="{rx:.2}" y="{ry:.2}" width="{cw:.2}" height="{ch:.2}" rx="{r:.2}" fill="#f2f2f2" fill-opacity="0.28"/>"##
-                    ));
-                }
+                items.push_str(&format!(
+                    r##"<rect x="{rx:.2}" y="{ry:.2}" width="{cw:.2}" height="{ch:.2}" rx="{r:.2}" fill="#f2f2f2" fill-opacity="0.28"/>"##
+                ));
             }
         }
     }
@@ -343,6 +368,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
             Ok(Event::Click) => {
+                if cfg.display_style == 1 {
+                    if let (Some(cx), Some(ix), Some(iw)) = (
+                        query_cursor_x(&sock),
+                        applet_get_f64(&proxy, "x"),
+                        applet_get_f64(&proxy, "width"),
+                    ) {
+                        if iw > 1.0 {
+                            let left = ix - iw * 0.5;
+                            let rel = ((cx - left) / iw).clamp(0.0, 0.9999);
+                            let idx = (rel * st.total() as f64).floor() as i64;
+                            set_ws(&sock, st, idx % st.w, idx / st.w);
+                            continue;
+                        }
+                    }
+                }
                 if cfg.click_action == 1 {
                     toggle_expo(&sock);
                 } else {
