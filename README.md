@@ -9,7 +9,7 @@ Cairo-Dock's built-in `switcher` plugin doesn't yet read Wayfire's workspace gri
 - **Live event-driven updates**: Streams `wset-workspace-changed` directly from Wayfire IPC (zero polling).
 - **Adaptive grid icon**: Automatically reads `grid_width × grid_height` from Wayfire (`3×1`, `4×1`, `2×2`, `3×3`, etc.) and renders a crisp monochrome SVG at `max(1, cols / rows)` aspect ratio.
 - **Clickable frosted-glass grid popup** (`wf-grid-popup.py`, GTK3 + `gtk-layer-shell`): Click any workspace tile to jump straight to it, or click **Expo Overview**; dismisses on `Esc`, focus loss, or clicking the icon again.
-- **Configurable click behaviour**: Left-click opens the grid popup and middle-click toggles Wayfire **Expo** (or swap them in `WayfireSwitcher` settings).
+- **Configurable click behavior**: Left-click opens the grid popup and middle-click toggles Wayfire **Expo** (or swap them in `WayfireSwitcher` settings).
 - **Trackpad-friendly debounced scrolling**: `300ms` scroll debounce so a touchpad flick steps cleanly one workspace at a time.
 
 ## Requirements

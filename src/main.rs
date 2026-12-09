@@ -153,6 +153,61 @@ fn applet_get_f64(proxy: &Proxy, prop: &str) -> Option<f64> {
     None
 }
 
+fn desired_icon_size(st: WsState, style: i64) -> String {
+    match style {
+        2 => "0;0;".into(),
+        1 => {
+            let total = st.total();
+            let w_svg = 4 + total * 18 + (total - 1) * 3;
+            let icon_w = ((28 * w_svg) + 11) / 22;
+            format!("{icon_w};28;")
+        }
+        _ => {
+            if st.w <= st.h {
+                "0;0;".into()
+            } else {
+                let icon_w = ((28 * st.w) + (st.h / 2)) / st.h;
+                format!("{icon_w};28;")
+            }
+        }
+    }
+}
+
+/// Update `icon size=` in our .conf if needed and ask Cairo-Dock to reload our instance
+/// so the icon resizes tightly with zero empty space or stretching.
+fn sync_icon_size(conn: &Connection, conf_path: &Path, st: WsState, style: i64) -> bool {
+    let desired = desired_icon_size(st, style);
+    let Ok(text) = fs::read_to_string(conf_path) else { return false };
+    let mut changed = false;
+    let mut in_icon = false;
+    let mut out = String::with_capacity(text.len() + 16);
+    for line in text.lines() {
+        let t = line.trim();
+        if t.starts_with('[') { in_icon = t == "[Icon]"; }
+        if in_icon && t.starts_with("icon size") && t.contains('=') {
+            let cur = t.split_once('=').map(|(_, v)| v.trim()).unwrap_or("");
+            if cur != desired {
+                out.push_str(&format!("icon size={desired}\n"));
+                changed = true;
+                continue;
+            }
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    if !changed { return false; }
+    if fs::write(conf_path, out).is_err() { return false; }
+    if let Ok(main_proxy) = Builder::<Proxy<'static>>::new(conn)
+        .destination(DOCK_BUS_NAME)
+        .and_then(|b| b.path("/org/cairodock/CairoDock"))
+        .and_then(|b| b.interface(DOCK_BUS_NAME))
+        .and_then(|b| b.cache_properties(CacheProperties::No).build())
+    {
+        let _ = main_proxy.call_method("Reload", &("type=Module-Instance & module=WayfireSwitcher",));
+    }
+    true
+}
+
 fn toggle_expo(sock: &str) {
     let _ = ipc_call(sock, "expo/toggle", json!({}));
 }
@@ -367,13 +422,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Ok(())
     };
 
+    sync_icon_size(&conn, &conf_path, st, cfg.display_style);
     draw(&proxy, st, cfg.display_style, &mut flip)?;
 
     loop {
         match rx.recv_timeout(Duration::from_secs(10)) {
             Ok(Event::WsChanged(new_st)) => {
                 if new_st != st {
+                    let grid_changed = new_st.w != st.w || new_st.h != st.h;
                     st = new_st;
+                    if grid_changed { sync_icon_size(&conn, &conf_path, st, cfg.display_style); }
                     if draw(&proxy, st, cfg.display_style, &mut flip).is_err() { break; }
                 }
             }
@@ -418,6 +476,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Ok(Event::Reload) => {
                 cfg = load_config(&conf_path);
                 if let Some(new_st) = query_ws(&sock) { st = new_st; }
+                sync_icon_size(&conn, &conf_path, st, cfg.display_style);
                 if draw(&proxy, st, cfg.display_style, &mut flip).is_err() { break; }
             }
             Ok(Event::Stop) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
