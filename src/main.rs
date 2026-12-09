@@ -168,14 +168,18 @@ fn toggle_popup(applet_dir: &Path) {
 
 /// Render a crisp monochrome grid SVG with aspect ratio max(1, cols/rows)
 /// so wide layouts (like 4x1 or 3x2) keep every workspace cell cleanly square.
-fn render_svg(st: WsState, style: i64) -> String {
+fn render_svg(st: WsState, style: i64, box_aspect: f64) -> String {
     let h_svg = 22.0_f64;
 
     if style == 2 {
-        // Single rounded badge with active workspace number
+        // Single rounded badge with active workspace number (always 1:1, never stretched)
         let num = st.index() + 1;
+        let w_svg = (h_svg * box_aspect.max(1.0)).round();
+        let ox = (w_svg - 22.0) * 0.5;
+        let rx = ox + 2.5;
+        let cx = ox + 11.0;
         return format!(
-            r##"<svg xmlns="http://www.w3.org/2000/svg" width="22" height="22" viewBox="0 0 22 22"><rect x="2.5" y="2.5" width="17" height="17" rx="4.5" fill="#f2f2f2" fill-opacity="0.16" stroke="#f2f2f2" stroke-opacity="0.45" stroke-width="1.2"/><text x="11" y="15.2" text-anchor="middle" font-family="Inter, sans-serif" font-size="11.5" font-weight="700" fill="#f2f2f2">{num}</text></svg>"##
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="{w_svg:.0}" height="22" viewBox="0 0 {w_svg:.0} 22"><rect x="{rx:.2}" y="2.5" width="17" height="17" rx="4.5" fill="#f2f2f2" fill-opacity="0.16" stroke="#f2f2f2" stroke-opacity="0.45" stroke-width="1.2"/><text x="{cx:.2}" y="15.2" text-anchor="middle" font-family="Inter, sans-serif" font-size="11.5" font-weight="700" fill="#f2f2f2">{num}</text></svg>"##
         );
     }
 
@@ -208,11 +212,13 @@ fn render_svg(st: WsState, style: i64) -> String {
         );
     }
 
-    // Style 0: Monochrome grid tiles (cols x rows)
-    let ratio = (st.w as f64 / st.h as f64).max(1.0);
-    let w_svg = (h_svg * ratio).round();
+    // Style 0: Monochrome grid tiles (cols x rows, centered and never stretched)
+    let grid_ratio = (st.w as f64 / st.h as f64).max(1.0);
+    let w_svg = (h_svg * box_aspect.max(grid_ratio)).round();
+    let grid_w = (h_svg * grid_ratio).round();
+    let ox = (w_svg - grid_w) * 0.5;
     let pad = 2.5_f64;
-    let area_w = w_svg - 2.0 * pad;
+    let area_w = grid_w - 2.0 * pad;
     let area_h = h_svg - 2.0 * pad;
     let gap = 2.0_f64;
     let cw = (area_w - gap * (st.w as f64 - 1.0)) / st.w as f64;
@@ -222,7 +228,7 @@ fn render_svg(st: WsState, style: i64) -> String {
     let mut items = String::new();
     for row in 0..st.h {
         for col in 0..st.w {
-            let rx = pad + col as f64 * (cw + gap);
+            let rx = ox + pad + col as f64 * (cw + gap);
             let ry = pad + row as f64 * (ch + gap);
             if col == st.x && row == st.y {
                 items.push_str(&format!(
@@ -349,7 +355,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let name = format!("wf-switcher-{id}-{}.svg", usize::from(*flip));
         let path = out_dir.join(&name);
         let tmp = out_dir.join(format!(".{name}.tmp"));
-        if fs::write(&tmp, render_svg(st, style)).and_then(|_| fs::rename(&tmp, &path)).is_ok() {
+        let aspect = match (applet_get_f64(proxy, "width"), applet_get_f64(proxy, "height")) {
+            (Some(w), Some(h)) if w > 1.0 && h > 1.0 => w / h,
+            _ => 1.0,
+        };
+        if fs::write(&tmp, render_svg(st, style, aspect)).and_then(|_| fs::rename(&tmp, &path)).is_ok() {
             proxy.call_method("SetIcon", &(path.to_string_lossy().as_ref(),))?;
             let label = format!("Workspace {} ({},{})", st.index() + 1, st.x + 1, st.y + 1);
             proxy.call_method("SetLabel", &(label.as_str(),))?;
