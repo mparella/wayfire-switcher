@@ -48,11 +48,13 @@ struct Config {
     /// 0 = Left-click: Grid Popup / Middle-click: Expo
     /// 1 = Left-click: Expo / Middle-click: Grid Popup
     click_action: i64,
+    /// 0 = Grid tiles, 1 = Numbered pills (all workspaces), 2 = Single number badge
+    display_style: i64,
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Self { click_action: 0 }
+        Self { click_action: 0, display_style: 0 }
     }
 }
 
@@ -66,8 +68,10 @@ fn load_config(path: &Path) -> Config {
         if line.starts_with('[') { in_cfg = line == "[Configuration]"; continue; }
         if !in_cfg { continue; }
         if let Some((k, v)) = line.split_once('=') {
-            if k.trim() == "click action" {
-                if let Ok(n) = v.trim().parse::<i64>() { cfg.click_action = n; }
+            match k.trim() {
+                "click action" => if let Ok(n) = v.trim().parse::<i64>() { cfg.click_action = n; },
+                "display style" => if let Ok(n) = v.trim().parse::<i64>() { cfg.display_style = n; },
+                _ => {}
             }
         }
     }
@@ -150,36 +154,64 @@ fn toggle_popup(applet_dir: &Path) {
 
 /// Render a crisp monochrome grid SVG with aspect ratio max(1, cols/rows)
 /// so wide layouts (like 4x1 or 3x2) keep every workspace cell cleanly square.
-fn render_svg(st: WsState) -> String {
+fn render_svg(st: WsState, style: i64) -> String {
     let h_svg = 22.0_f64;
+
+    if style == 2 {
+        // Single rounded badge with active workspace number
+        let num = st.index() + 1;
+        return format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="22" height="22" viewBox="0 0 22 22"><rect x="2.5" y="2.5" width="17" height="17" rx="4.5" fill="#f2f2f2" fill-opacity="0.16" stroke="#f2f2f2" stroke-opacity="0.45" stroke-width="1.2"/><text x="11" y="15.2" text-anchor="middle" font-family="Inter, sans-serif" font-size="11.5" font-weight="700" fill="#f2f2f2">{num}</text></svg>"##
+        );
+    }
+
     let ratio = (st.w as f64 / st.h as f64).max(1.0);
     let w_svg = (h_svg * ratio).round();
-    let pad = 3.0_f64;
+    let pad = 2.5_f64;
     let area_w = w_svg - 2.0 * pad;
     let area_h = h_svg - 2.0 * pad;
-    let gap = 1.6_f64;
+    let gap = 2.0_f64;
     let cw = (area_w - gap * (st.w as f64 - 1.0)) / st.w as f64;
     let ch = (area_h - gap * (st.h as f64 - 1.0)) / st.h as f64;
-    let r = (cw.min(ch) * 0.25).clamp(0.7, 2.2);
+    let r = (cw.min(ch) * 0.25).clamp(0.8, 4.0);
 
-    let mut rects = String::new();
+    let mut items = String::new();
     for row in 0..st.h {
         for col in 0..st.w {
             let rx = pad + col as f64 * (cw + gap);
             let ry = pad + row as f64 * (ch + gap);
-            if col == st.x && row == st.y {
-                rects.push_str(&format!(
-                    r##"<rect x="{rx:.2}" y="{ry:.2}" width="{cw:.2}" height="{ch:.2}" rx="{r:.2}" fill="#f2f2f2"/>"##
-                ));
+            let active = col == st.x && row == st.y;
+            if style == 1 {
+                // Numbered pills (all workspaces)
+                let num = row * st.w + col + 1;
+                let cx = rx + cw * 0.5;
+                let fs = (ch * 0.62).clamp(6.0, 11.5);
+                let cy = ry + ch * 0.5 + fs * 0.35;
+                if active {
+                    items.push_str(&format!(
+                        r##"<rect x="{rx:.2}" y="{ry:.2}" width="{cw:.2}" height="{ch:.2}" rx="{r:.2}" fill="#f2f2f2"/><text x="{cx:.2}" y="{cy:.2}" text-anchor="middle" font-family="Inter, sans-serif" font-size="{fs:.1}" font-weight="700" fill="#16161a">{num}</text>"##
+                    ));
+                } else {
+                    items.push_str(&format!(
+                        r##"<rect x="{rx:.2}" y="{ry:.2}" width="{cw:.2}" height="{ch:.2}" rx="{r:.2}" fill="#f2f2f2" fill-opacity="0.16"/><text x="{cx:.2}" y="{cy:.2}" text-anchor="middle" font-family="Inter, sans-serif" font-size="{fs:.1}" font-weight="600" fill="#f2f2f2" fill-opacity="0.82">{num}</text>"##
+                    ));
+                }
             } else {
-                rects.push_str(&format!(
-                    r##"<rect x="{rx:.2}" y="{ry:.2}" width="{cw:.2}" height="{ch:.2}" rx="{r:.2}" fill="#f2f2f2" fill-opacity="0.28"/>"##
-                ));
+                // Grid tiles
+                if active {
+                    items.push_str(&format!(
+                        r##"<rect x="{rx:.2}" y="{ry:.2}" width="{cw:.2}" height="{ch:.2}" rx="{r:.2}" fill="#f2f2f2"/>"##
+                    ));
+                } else {
+                    items.push_str(&format!(
+                        r##"<rect x="{rx:.2}" y="{ry:.2}" width="{cw:.2}" height="{ch:.2}" rx="{r:.2}" fill="#f2f2f2" fill-opacity="0.28"/>"##
+                    ));
+                }
             }
         }
     }
     format!(
-        r#"<svg xmlns="http://www.w3.org/2000/svg" width="{w_svg:.0}" height="{h_svg:.0}" viewBox="0 0 {w_svg:.0} {h_svg:.0}">{rects}</svg>"#
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="{w_svg:.0}" height="{h_svg:.0}" viewBox="0 0 {w_svg:.0} {h_svg:.0}">{items}</svg>"#
     )
 }
 
@@ -287,12 +319,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut flip = false;
     let mut last_scroll = Instant::now() - SCROLL_DEBOUNCE;
 
-    let draw = |proxy: &Proxy, st: WsState, flip: &mut bool| -> zbus::Result<()> {
+    let draw = |proxy: &Proxy, st: WsState, style: i64, flip: &mut bool| -> zbus::Result<()> {
         *flip = !*flip;
         let name = format!("wf-switcher-{id}-{}.svg", usize::from(*flip));
         let path = out_dir.join(&name);
         let tmp = out_dir.join(format!(".{name}.tmp"));
-        if fs::write(&tmp, render_svg(st)).and_then(|_| fs::rename(&tmp, &path)).is_ok() {
+        if fs::write(&tmp, render_svg(st, style)).and_then(|_| fs::rename(&tmp, &path)).is_ok() {
             proxy.call_method("SetIcon", &(path.to_string_lossy().as_ref(),))?;
             let label = format!("Workspace {} ({},{})", st.index() + 1, st.x + 1, st.y + 1);
             proxy.call_method("SetLabel", &(label.as_str(),))?;
@@ -300,14 +332,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Ok(())
     };
 
-    draw(&proxy, st, &mut flip)?;
+    draw(&proxy, st, cfg.display_style, &mut flip)?;
 
     loop {
         match rx.recv_timeout(Duration::from_secs(10)) {
             Ok(Event::WsChanged(new_st)) => {
                 if new_st != st {
                     st = new_st;
-                    if draw(&proxy, st, &mut flip).is_err() { break; }
+                    if draw(&proxy, st, cfg.display_style, &mut flip).is_err() { break; }
                 }
             }
             Ok(Event::Click) => {
@@ -336,7 +368,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Ok(Event::Reload) => {
                 cfg = load_config(&conf_path);
                 if let Some(new_st) = query_ws(&sock) { st = new_st; }
-                if draw(&proxy, st, &mut flip).is_err() { break; }
+                if draw(&proxy, st, cfg.display_style, &mut flip).is_err() { break; }
             }
             Ok(Event::Stop) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
             Err(mpsc::RecvTimeoutError::Timeout) => {
